@@ -2,238 +2,177 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
 import inspect
 import logging
+import math
 import secrets
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Mapping, Sequence
 
-from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
-
-from .codec import PacketCodec
+from .codec import Packet, PacketCodec
 from .constants import (
-    DEFAULT_BURST,
-    DEFAULT_PATH_VALIDATION_TTL,
-    DEFAULT_RATE,
-    DEFAULT_RESPONSE_CACHE_TTL,
-    DEFAULT_RESUMPTION_TTL,
-    DEFAULT_STREAM_LIMIT,
-    FLAG_ENCRYPTED,
-    FLAG_RESPONSE,
-    FLAG_0RTT,
-    HEADER_SIZE,
-    MAX_BODY_BYTES,
-    MAX_CLIENT_ID_BYTES,
-    MAX_PACKET_SIZE,
-    MAX_PATH_BYTES,
-    MAX_PENDING_TTL,
-    MAX_SESSION_TTL,
-    MAX_TICKET_BYTES,
-    METHOD_NAMES,
-    METHOD_NONE,
-    MSG_ACK,
-    MSG_CHALLENGE,
-    MSG_CLOSE,
-    MSG_ERROR,
-    MSG_FRAME_ACK,
-    MSG_HELLO,
-    MSG_PATH_CHALLENGE,
-    MSG_PATH_RESPONSE,
-    MSG_PING,
-    MSG_PONG,
-    MSG_PROVE,
-    MSG_REQUEST,
-    MSG_RESPONSE,
+    CONTROL_STREAM_ID, DEFAULT_BURST, DEFAULT_PATH_VALIDATION_TTL, DEFAULT_RATE,
+    DEFAULT_RESPONSE_CACHE_TTL, DEFAULT_STREAM_LIMIT, MAX_CLIENT_ID_BYTES, MAX_PENDING_TTL,
+    MAX_SESSION_TTL, METHOD_NAMES, MSG_ACK, MSG_CLOSE, MSG_FRAME_ACK, MSG_HELLO,
+    MSG_KEY_REQUEST, MSG_KEY_RESPONSE, MSG_PATH_CHALLENGE, MSG_PATH_RESPONSE, MSG_PING,
+    MSG_PONG, MSG_PROVE, MSG_REQUEST, MSG_RESPONSE,
 )
-from .exceptions import ConnectionClosed, HandshakeError, PacketTooLarge, ProtocolError, RouteNotFound, SecurityError
+from .exceptions import PacketTooLarge, ProtocolError, RouteNotFound, SecurityError
+from .handshake import Negotiated, confirmation, make_challenge, open_hello, verify_confirmation
+from .pq import PostQuantumKeyPair, validate_public_key
+from .pairing import PairingCode
 from .routing import FastUDPApp, Request, Response, TransportSessionProxy, build_handler_kwargs, normalize_response, split_path
-from .congestion import UDPCongestionController
-from .security import ReplayWindow, TokenBucket, derive_session_key, mac, now_ts, open_ticket, seal_ticket, ts_ok
+from .security import TokenBucket, TrafficState, digest
+from .transport import RustDatagramTransport, create_rust_endpoint
+from .storage import SecurityStore, default_state_directory
+
+Address = tuple[str, int]
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, repr=False)
 class PendingHandshake:
     client_id: str
-    client_addr: Tuple[str, int]
-    cnonce: bytes
-    snonce: bytes
-    cookie: bytes
-    ts: int
-    created_at: float
+    client_addr: Address
+    hello_hash: bytes
+    negotiated: Negotiated
     expires_at: float
+    activated: bool = False
+    enrollment_digest: bytes | None = None
+    enrollment_public: bytes | None = None
+    activating: bool = False
 
 
 @dataclass(slots=True)
 class SessionState:
     session_id: int
     client_id: str
-    client_addr: Tuple[str, int]
-    session_key: bytes
-    created_at: float
+    client_addr: Address
+    crypto: TrafficState = field(repr=False)
     expires_at: float
-    resumption_ticket: bytes = b""
-    send_seqs: Dict[int, int] = field(default_factory=dict)
-    recv_windows: Dict[int, ReplayWindow] = field(default_factory=dict)
-    response_cache: Dict[Tuple[int, int], Tuple[bytes, float]] = field(default_factory=dict)
-    inflight_requests: Dict[Tuple[int, int], float] = field(default_factory=dict)
-    path_validation: Dict[Tuple[str, int], Tuple[bytes, float]] = field(default_factory=dict)
-    last_activity: float = field(default_factory=time.monotonic)
     closed: bool = False
+    response_cache: dict[tuple[int, int], tuple[bytes, bytes, float]] = field(default_factory=dict, repr=False)
+    inflight_requests: dict[tuple[int, int], bytes] = field(default_factory=dict, repr=False)
+    tasks: set[asyncio.Task[None]] = field(default_factory=set, repr=False)
+    path_validation: dict[Address, tuple[bytes, float]] = field(default_factory=dict, repr=False)
 
 
 class FastUDPServer(asyncio.DatagramProtocol):
-    def __init__(
-        self,
-        *,
-        psk: str,
-        bind: str = "0.0.0.0",
-        port: int = 9999,
-        rate_limit_per_ip: float = DEFAULT_RATE,
-        burst_per_ip: float = DEFAULT_BURST,
-        session_ttl: float = MAX_SESSION_TTL,
-        pending_ttl: float = MAX_PENDING_TTL,
-        max_clients: int = 65535,
-        max_streams_per_session: int = DEFAULT_STREAM_LIMIT,
-        response_cache_ttl: float = DEFAULT_RESPONSE_CACHE_TTL,
-        resumption_ttl: float = DEFAULT_RESUMPTION_TTL,
-        path_validation_ttl: float = DEFAULT_PATH_VALIDATION_TTL,
-        logger: Optional[logging.Logger] = None,
-    ) -> None:
-        self.psk = psk.encode("utf-8")
-        self.bind = bind
-        self.port = port
-        self.rate_limit_per_ip = rate_limit_per_ip
-        self.burst_per_ip = burst_per_ip
-        self.session_ttl = session_ttl
-        self.pending_ttl = pending_ttl
-        self.max_clients = max_clients
-        self.max_streams_per_session = max_streams_per_session
-        self.response_cache_ttl = response_cache_ttl
-        self.resumption_ttl = resumption_ttl
-        self.path_validation_ttl = path_validation_ttl
-
+    def __init__(self, *, identity: PostQuantumKeyPair | None = None,
+                 trusted_clients: Mapping[str, bytes] | None = None, state_dir: str | Path | None = None,
+                 bind: str = "0.0.0.0", port: int = 9999,
+                 rate_limit_per_ip: float = DEFAULT_RATE, burst_per_ip: float = DEFAULT_BURST,
+                 session_ttl: float = MAX_SESSION_TTL, pending_ttl: float = MAX_PENDING_TTL,
+                 max_clients: int = 65535, max_streams_per_session: int = DEFAULT_STREAM_LIMIT,
+                 response_cache_ttl: float = DEFAULT_RESPONSE_CACHE_TTL,
+                 path_validation_ttl: float = DEFAULT_PATH_VALIDATION_TTL,
+                 max_pending: int = 1024, max_crypto_tasks: int = 16,
+                 max_cached_responses: int = 1024, logger: logging.Logger | None = None) -> None:
+        if min(session_ttl, pending_ttl, response_cache_ttl, path_validation_ttl) <= 0:
+            raise ValueError("timeouts must be positive")
+        if min(max_clients, max_streams_per_session, max_pending, max_crypto_tasks, max_cached_responses) < 1:
+            raise ValueError("limits must be positive")
+        self._state = None
+        if identity is None or trusted_clients is None or state_dir is not None:
+            base = Path(state_dir) if state_dir is not None else default_state_directory()
+            self._state = SecurityStore(base / f"server-{port}")
+            identity = self._state.identity(identity)
+            if trusted_clients is None:
+                trusted_clients = self._state.clients()
+        self.identity = identity
+        self.trusted_clients = {}
+        for client_id, public in (trusted_clients or {}).items():
+            if not client_id or len(client_id.encode("utf-8")) > MAX_CLIENT_ID_BYTES:
+                raise ValueError("invalid trusted client_id")
+            self.trusted_clients[client_id] = validate_public_key(public)
+        self.bind, self.port = bind, port
+        self.rate_limit_per_ip, self.burst_per_ip = rate_limit_per_ip, burst_per_ip
+        self.session_ttl, self.pending_ttl = session_ttl, pending_ttl
+        self.max_clients, self.max_streams_per_session = max_clients, max_streams_per_session
+        self.response_cache_ttl, self.path_validation_ttl = response_cache_ttl, path_validation_ttl
+        self.max_pending, self.max_crypto_tasks = max_pending, max_crypto_tasks
+        self.max_cached_responses = max_cached_responses
         self.app = FastUDPApp()
         self.router = self.app.router
-        self.loop: Optional[asyncio.AbstractEventLoop] = None
-        self.transport: Optional[asyncio.DatagramTransport] = None
-        self.pending: Dict[Tuple[str, int, str, bytes], PendingHandshake] = {}
-        self.sessions: Dict[int, SessionState] = {}
-        self.rate_limits: Dict[str, TokenBucket] = {}
-        self._cleanup_task: Optional[asyncio.Task[None]] = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.transport: RustDatagramTransport | None = None
+        self.sessions: dict[int, SessionState] = {}
+        self.pending: dict[int, PendingHandshake] = {}
+        self._hello_index: dict[tuple[Address, bytes], int] = {}
+        self._hello_tasks: dict[tuple[Address, bytes], asyncio.Task[None]] = {}
+        self.rate_limits: dict[str, TokenBucket] = {}
+        self._cleanup_task: asyncio.Task[None] | None = None
         self._closed = False
-        self.congestion = UDPCongestionController()
         self.logger = logger or logging.getLogger("fastudp.server")
+        self._invitations: dict[bytes, float] = {}
+        self._reserved_invitations: dict[bytes, int] = {}
+        self._enrollment_tasks: set[asyncio.Task[None]] = set()
+        self.pairing_code: str | None = None
+        if self._state is not None and not self.trusted_clients:
+            self.create_invitation()
 
-    def route(self, path: str, methods: Sequence[str]) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def create_invitation(self, ttl: float = 300.0) -> str:
+        if not math.isfinite(ttl) or ttl <= 0 or ttl > 3600:
+            raise ValueError("pairing lifetime must be between 0 and 3600 seconds")
+        now = time.monotonic()
+        self._invitations = {key: expiry for key, expiry in self._invitations.items() if expiry > now}
+        if len(self._invitations) >= 16:
+            raise ProtocolError("too many pending pairing invitations")
+        invitation = PairingCode.create(self.identity.public_key)
+        code = invitation.encode()
+        if self._state is not None:
+            self._state.save_local_invitation(code, time.time() + ttl)
+        self._invitations[digest(invitation.token)] = now + ttl
+        self.pairing_code = code
+        return code
+
+    def route(self, path: str, methods: Sequence[str]):
         return self.app.route(path, methods)
 
-    def get(self, path: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def get(self, path: str):
         return self.app.get(path)
 
-    def post(self, path: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def post(self, path: str):
         return self.app.post(path)
 
-    def put(self, path: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def put(self, path: str):
         return self.app.put(path)
 
-    def delete(self, path: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def delete(self, path: str):
         return self.app.delete(path)
 
-    def patch(self, path: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def patch(self, path: str):
         return self.app.patch(path)
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
         self.loop = asyncio.get_running_loop()
         self._cleanup_task = self.loop.create_task(self._cleanup_loop())
-        sockname = transport.get_extra_info("sockname")
-        self.logger.info("server listening on %s", sockname)
+        self.logger.info("X-Wing server listening on %s", transport.get_extra_info("sockname"))
 
-    def connection_lost(self, exc: Optional[Exception]) -> None:
+    def connection_lost(self, exc: Exception | None) -> None:
         if exc is not None:
             self.logger.error("connection lost: %r", exc)
         if self._cleanup_task is not None:
             self._cleanup_task.cancel()
-            self._cleanup_task = None
         self.transport = None
 
-    def datagram_received(self, data: bytes, addr: Tuple[str, int]) -> None:
-        if self.transport is None:
-            return
-        if not self._rate_allow(addr[0]):
-            self.logger.warning("rate limited packet from %s:%s", addr[0], addr[1])
-            return
-        if len(data) > MAX_PACKET_SIZE or len(data) < HEADER_SIZE:
-            return
-        try:
-            msg_type, method, flags, session_id, stream_id, seq, request_id, path_len, body_len = PacketCodec.unpack_header(data)
-            offset = HEADER_SIZE
-            if path_len > MAX_PATH_BYTES or body_len > MAX_BODY_BYTES:
-                raise PacketTooLarge("packet payload limit exceeded")
-            if len(data) < offset + path_len + body_len:
-                raise ProtocolError("truncated packet")
-            path_bytes = data[offset:offset + path_len]
-            body = data[offset + path_len:offset + path_len + body_len]
-
-            if msg_type == MSG_HELLO:
-                self._handle_hello(body, addr)
-                return
-            if msg_type == MSG_PROVE:
-                self._handle_prove(body, addr)
-                return
-            if msg_type == MSG_PING:
-                self._handle_ping(session_id, stream_id, seq, request_id, addr)
-                return
-            if msg_type == MSG_PATH_RESPONSE:
-                self._handle_path_response(session_id, body, addr)
-                return
-
-            session = self.sessions.get(session_id)
-            if session is None:
-                self.logger.debug("unknown session_id=%s from %s:%s", session_id, addr[0], addr[1])
-                return
-            if time.monotonic() > session.expires_at:
-                self.sessions.pop(session_id, None)
-                self.logger.info("expired session_id=%s", session_id)
-                return
-
-            if session.client_addr != addr:
-                if not self._path_validated(session, addr):
-                    self._issue_path_challenge(session, addr)
-                    return
-                session.client_addr = addr
-
-            session.last_activity = time.monotonic()
-
-            if msg_type == MSG_REQUEST:
-                self._handle_request(session, method, flags, stream_id, seq, request_id, path_bytes, body, addr)
-                return
-            if msg_type == MSG_RESPONSE:
-                self._handle_response(session, flags, stream_id, seq, request_id, body)
-                return
-            if msg_type == MSG_FRAME_ACK:
-                self._handle_frame_ack(session, stream_id, seq, request_id)
-                return
-            if msg_type == MSG_PONG:
-                return
-            if msg_type == MSG_CLOSE:
-                session.closed = True
-                self.sessions.pop(session_id, None)
-                return
-        except Exception as exc:
-            self.logger.debug("datagram handling failed from %s:%s: %r", addr[0], addr[1], exc)
-
     def error_received(self, exc: Exception) -> None:
-        self.logger.warning("socket error: %r", exc)
+        self.logger.warning("UDP transport error: %r", exc)
 
     async def serve(self) -> None:
-        loop = asyncio.get_running_loop()
-        await loop.create_datagram_endpoint(lambda: self, local_addr=(self.bind, self.port))
+        if self.transport is not None:
+            raise ProtocolError("server is already running")
+        self._closed = False
+        if self._state is not None and not self.trusted_clients and not self._invitations:
+            self.create_invitation()
+        transport = await create_rust_endpoint(
+            self, local_addr=(self.bind, self.port), max_peers=self.max_clients + self.max_pending,
+            idle_timeout=max(self.session_ttl, self.pending_ttl, 1.0),
+        )
         try:
-            while self.transport is not None:
-                await asyncio.sleep(3600)
+            await transport.wait_closed()
         except asyncio.CancelledError:
             pass
         finally:
@@ -243,416 +182,304 @@ class FastUDPServer(asyncio.DatagramProtocol):
         if self._closed:
             return
         self._closed = True
+        tasks = list(self._hello_tasks.values()) + list(self._enrollment_tasks)
+        for session in self.sessions.values():
+            with contextlib.suppress(OSError, ProtocolError):
+                self._send_packet(session.client_addr, session.crypto.seal(MSG_CLOSE, CONTROL_STREAM_ID, 0, b""))
+            session.closed = True
+            tasks.extend(session.tasks)
         if self._cleanup_task is not None:
-            self._cleanup_task.cancel()
-            with contextlib.suppress(Exception):
-                await self._cleanup_task
+            tasks.append(self._cleanup_task)
+            self._cleanup_task = None
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         if self.transport is not None:
-            self.transport.close()
+            transport = self.transport
+            transport.close()
+            await transport.wait_closed()
             self.transport = None
+        self.pending.clear()
+        self._hello_index.clear()
+        self._hello_tasks.clear()
+        self.sessions.clear()
+        self.rate_limits.clear()
+        self._invitations.clear()
+        self._reserved_invitations.clear()
+        self.pairing_code = None
 
     def _rate_allow(self, ip: str) -> bool:
         bucket = self.rate_limits.get(ip)
         if bucket is None:
+            if len(self.rate_limits) >= self.max_clients + self.max_pending:
+                return False
             bucket = TokenBucket(self.rate_limit_per_ip, self.burst_per_ip)
             self.rate_limits[ip] = bucket
         return bucket.allow()
 
-    async def _cleanup_loop(self) -> None:
+    def datagram_received(self, data: bytes, addr: Address) -> None:
+        if self.transport is None or self._closed or not self._rate_allow(addr[0]):
+            return
         try:
-            while True:
-                await asyncio.sleep(1.0)
-                now = time.monotonic()
-                for key, pending in list(self.pending.items()):
-                    if pending.expires_at < now:
-                        self.pending.pop(key, None)
-                for session_id, session in list(self.sessions.items()):
-                    if session.expires_at < now or session.closed:
-                        self.sessions.pop(session_id, None)
-                        continue
-                    for cache_key, (_, expires_at) in list(session.response_cache.items()):
-                        if expires_at < now:
-                            session.response_cache.pop(cache_key, None)
-                    for cache_key, expires_at in list(session.inflight_requests.items()):
-                        if expires_at < now:
-                            session.inflight_requests.pop(cache_key, None)
-                    for addr_key, (_, expires_at) in list(session.path_validation.items()):
-                        if expires_at < now:
-                            session.path_validation.pop(addr_key, None)
+            packet = PacketCodec.decode(data)
+            if packet.msg_type == MSG_KEY_REQUEST:
+                public = self.identity.public_key
+                if len(packet.body) == 16 + len(public) and not any(packet.body[16:]):
+                    response = PacketCodec.handshake(MSG_KEY_RESPONSE, 0, packet.body[:16] + public)
+                    self._send_packet(addr, response)
+                return
+            if packet.msg_type == MSG_HELLO:
+                self._schedule_hello(data, addr)
+                return
+            if packet.msg_type == MSG_PROVE:
+                self._handle_prove(data, packet, addr)
+                return
+            session = self.sessions.get(packet.session_id)
+            if session is None or session.closed or session.expires_at <= time.monotonic():
+                return
+            if packet.msg_type not in (MSG_REQUEST, MSG_CLOSE, MSG_PING, MSG_PONG, MSG_PATH_RESPONSE):
+                return
+            plain = session.crypto.open(packet)
+            if not self._validate_address(session, packet, plain, addr):
+                return
+            session.expires_at = time.monotonic() + self.session_ttl
+            if packet.msg_type == MSG_REQUEST:
+                self._handle_request(session, packet, plain, digest(data))
+                return
+            if packet.stream_id != CONTROL_STREAM_ID or not session.crypto.accept(packet):
+                return
+            if packet.msg_type == MSG_CLOSE and not plain:
+                self._drop_session(session.session_id)
+            elif packet.msg_type == MSG_PING:
+                self._send_packet(addr, session.crypto.seal(MSG_PONG, CONTROL_STREAM_ID, packet.request_id, plain))
+        except (ProtocolError, ValueError, UnicodeError, OSError) as exc:
+            self.logger.debug("packet rejected from %s: %s", addr, exc)
+
+    def _schedule_hello(self, data: bytes, addr: Address) -> None:
+        key = (addr, digest(data))
+        sid = self._hello_index.get(key)
+        pending = self.pending.get(sid) if sid is not None else None
+        if pending is not None and pending.expires_at > time.monotonic():
+            self._send_packet(addr, pending.negotiated.challenge)
+            return
+        if key in self._hello_tasks or len(self._hello_tasks) >= self.max_crypto_tasks:
+            return
+        if len(self.pending) + len(self._hello_tasks) >= self.max_pending:
+            return
+        if len(self.sessions) >= self.max_clients:
+            return
+        self._hello_tasks[key] = asyncio.create_task(self._handle_hello(data, addr, key))
+
+    async def _handle_hello(self, data: bytes, addr: Address, key: tuple[Address, bytes]) -> None:
+        reserved = None
+        sid = None
+        try:
+            hello = await asyncio.to_thread(open_hello, self.identity, dict(self.trusted_clients), data,
+                                             dict(self._invitations))
+            sid = secrets.randbits(64) or 1
+            while sid in self.pending or sid in self.sessions:
+                sid = secrets.randbits(64) or 1
+            reserved = hello.enrollment_digest
+            if reserved is not None:
+                if self._invitations.get(reserved, 0) <= time.monotonic() or reserved in self._reserved_invitations:
+                    return
+                self._reserved_invitations[reserved] = sid
+            negotiated = await asyncio.to_thread(make_challenge, hello, data, sid)
+            if self._closed:
+                return
+            self.pending[sid] = PendingHandshake(
+                hello.client_id, addr, key[1], negotiated, time.monotonic() + self.pending_ttl,
+                enrollment_digest=reserved,
+                enrollment_public=hello.client_public if reserved is not None else None,
+            )
+            self._hello_index[key] = sid
+            self._send_packet(addr, negotiated.challenge)
+        except (ProtocolError, ValueError, UnicodeError, OSError) as exc:
+            self.logger.debug("handshake rejected from %s: %s", addr, exc)
+        finally:
+            self._hello_tasks.pop(key, None)
+            if reserved is not None and sid not in self.pending and self._reserved_invitations.get(reserved) == sid:
+                self._reserved_invitations.pop(reserved, None)
+
+    def _handle_prove(self, data: bytes, packet: Packet, addr: Address) -> None:
+        pending = self.pending.get(packet.session_id)
+        if pending is None or pending.client_addr != addr or pending.expires_at <= time.monotonic():
+            return
+        if not verify_confirmation(pending.negotiated, data, MSG_PROVE):
+            return
+        if pending.enrollment_digest is not None and not pending.activated:
+            if not pending.activating and self._invitations.get(pending.enrollment_digest, 0) > time.monotonic():
+                pending.activating = True
+                task = asyncio.create_task(self._finish_enrollment(pending))
+                self._enrollment_tasks.add(task)
+                task.add_done_callback(self._enrollment_tasks.discard)
+            return
+        self._activate_session(pending)
+
+    async def _finish_enrollment(self, pending: PendingHandshake) -> None:
+        try:
+            if len(self.sessions) >= self.max_clients:
+                return
+            public = pending.enrollment_public
+            if public is None:
+                raise SecurityError("missing enrollment public key")
+            old = self.trusted_clients.get(pending.client_id)
+            if old is not None and not secrets.compare_digest(old, public):
+                raise SecurityError("client identity changed during enrollment")
+            if self._state is not None:
+                await asyncio.to_thread(self._state.trust_client, pending.client_id, public)
+            if self._closed:
+                return
+            self.trusted_clients[pending.client_id] = public
+            self._invitations.pop(pending.enrollment_digest, None)
+            self._reserved_invitations.pop(pending.enrollment_digest, None)
+            if self.pairing_code is not None and digest(PairingCode.parse(self.pairing_code).token) == pending.enrollment_digest:
+                self.pairing_code = None
+            self._activate_session(pending)
+            if self._state is not None:
+                try:
+                    await asyncio.to_thread(self._state.clear_local_invitation, pending.enrollment_digest)
+                except (OSError, ValueError, ProtocolError) as exc:
+                    self.logger.debug("local pairing file cleanup failed: %s", exc)
+        except (OSError, ProtocolError) as exc:
+            self.logger.error("pairing could not be saved: %s", exc)
+        finally:
+            pending.activating = False
+
+    def _activate_session(self, pending: PendingHandshake) -> None:
+        sid = pending.negotiated.session_id
+        if not pending.activated:
+            if len(self.sessions) >= self.max_clients:
+                return
+            keys = pending.negotiated.keys
+            crypto = TrafficState(sid, keys.server_write, keys.client_write, self.max_streams_per_session)
+            self.sessions[sid] = SessionState(sid, pending.client_id, pending.client_addr,
+                                                           crypto, time.monotonic() + self.session_ttl)
+            pending.activated = True
+        session = self.sessions.get(sid)
+        if session is not None and not session.closed:
+            self._send_packet(pending.client_addr, confirmation(pending.negotiated, MSG_ACK))
+
+    def _validate_address(self, session: SessionState, packet: Packet, plain: bytes, addr: Address) -> bool:
+        if addr == session.client_addr:
+            return True
+        pending = session.path_validation.get(addr)
+        if packet.msg_type == MSG_PATH_RESPONSE and packet.stream_id == CONTROL_STREAM_ID:
+            if pending is not None and pending[1] > time.monotonic() and secrets.compare_digest(pending[0], plain):
+                session.path_validation.pop(addr, None)
+                session.client_addr = addr
+                return True
+            return False
+        if pending is None or pending[1] <= time.monotonic():
+            if len(session.path_validation) >= 8:
+                return False
+            token = secrets.token_bytes(16)
+            session.path_validation[addr] = (token, time.monotonic() + self.path_validation_ttl)
+            self._send_packet(addr, session.crypto.seal(MSG_PATH_CHALLENGE, CONTROL_STREAM_ID, 0, token))
+        return False
+
+    def _handle_request(self, session: SessionState, packet: Packet, plain: bytes, request_hash: bytes) -> None:
+        if packet.stream_id == CONTROL_STREAM_ID or not packet.request_id:
+            return
+        key = (packet.stream_id, packet.request_id)
+        cached = session.response_cache.get(key)
+        if cached is not None:
+            if cached[0] == request_hash and cached[2] > time.monotonic():
+                self._send_packet(session.client_addr, cached[1])
+            return
+        if key in session.inflight_requests:
+            return
+        if not session.crypto.accept(packet):
+            return
+        path, body = PacketCodec.decode_request(plain)
+        route_path, query = split_path(path)
+        if len(session.inflight_requests) >= self.max_streams_per_session:
+            self._send_response(session, packet, request_hash, Response.text("too many requests", 429))
+            return
+        self._send_packet(session.client_addr, session.crypto.seal(MSG_FRAME_ACK, packet.stream_id, packet.request_id, b""))
+        try:
+            handler, params = self.router.match(METHOD_NAMES[packet.method], route_path)
+        except RouteNotFound:
+            self._send_response(session, packet, request_hash, Response.json({"detail": "not found"}, 404))
+            return
+        request = Request(self.app, TransportSessionProxy(session, self), METHOD_NAMES[packet.method],
+                          route_path, path, query, params, body, packet.stream_id, packet.request_id)
+        session.inflight_requests[key] = request_hash
+        task = asyncio.create_task(self._run_request(session, packet, request_hash, handler, request))
+        session.tasks.add(task)
+        task.add_done_callback(session.tasks.discard)
+
+    async def _run_request(self, session: SessionState, packet: Packet, request_hash: bytes,
+                           handler: Callable[..., Any], request: Request) -> None:
+        try:
+            result = handler(**build_handler_kwargs(handler, request))
+            if inspect.isawaitable(result):
+                result = await result
+            response = normalize_response(result)
         except asyncio.CancelledError:
             return
-
-    def _cookie(self, addr: Tuple[str, int], client_id: str, cnonce: bytes, ts: int) -> bytes:
-        return mac(self.psk, "COOKIE", addr[0], addr[1], client_id, cnonce, ts)
-
-    def _session_ticket(self, session: SessionState) -> bytes:
-        payload = PacketCodec.encode_ticket_payload(
-            session.session_id,
-            session.session_key,
-            session.client_id,
-            int(time.time()),
-            int(time.time() + self.resumption_ttl),
-        )
-        return seal_ticket(self.psk, payload)
-
-    def _restore_ticket(self, ticket: bytes, client_id: str) -> Optional[Tuple[int, bytes]]:
-        try:
-            payload = open_ticket(self.psk, ticket)
-            session_id, issued_at, expires_at, ticket_client_id, session_key = PacketCodec.decode_ticket_payload(payload)
-            if ticket_client_id != client_id:
-                return None
-            if expires_at < int(time.time()):
-                return None
-            return session_id, session_key
         except Exception:
-            return None
+            self.logger.exception("request handler failed")
+            response = Response.json({"detail": "internal server error"}, 500)
+        finally:
+            session.inflight_requests.pop((packet.stream_id, packet.request_id), None)
+        if not self._closed and not session.closed:
+            try:
+                self._send_response(session, packet, request_hash, response)
+            except (OSError, ProtocolError) as exc:
+                self.logger.debug("response send failed: %s", exc)
 
-    def _encode_hello(self, client_id: str, cnonce: bytes, ts: int, ticket: bytes, mac_value: bytes) -> bytes:
-        return PacketCodec.encode_hello(client_id, cnonce, ts, ticket, mac_value)
-
-    def _decode_hello(self, body: bytes) -> Tuple[str, bytes, int, bytes, bytes]:
-        return PacketCodec.decode_hello(body)
-
-    def _encode_challenge(self, client_id: str, cnonce: bytes, snonce: bytes, cookie: bytes, ts: int, mac_value: bytes) -> bytes:
-        return PacketCodec.encode_challenge(client_id, cnonce, snonce, cookie, ts, mac_value)
-
-    def _decode_challenge(self, body: bytes) -> Tuple[str, bytes, bytes, bytes, int, bytes]:
-        return PacketCodec.decode_challenge(body)
-
-    def _encode_prove(self, client_id: str, cnonce: bytes, snonce: bytes, cookie: bytes, ts: int, mac_value: bytes) -> bytes:
-        return PacketCodec.encode_prove(client_id, cnonce, snonce, cookie, ts, mac_value)
-
-    def _decode_prove(self, body: bytes) -> Tuple[str, bytes, bytes, bytes, int, bytes]:
-        return PacketCodec.decode_prove(body)
-
-    def _encode_ack(self, session_id: int, client_id: str, cnonce: bytes, snonce: bytes, ts: int, ticket: bytes, mac_value: bytes) -> bytes:
-        return PacketCodec.encode_ack(session_id, client_id, cnonce, snonce, ts, ticket, mac_value)
-
-    def _decode_ack(self, body: bytes) -> Tuple[int, str, bytes, bytes, int, bytes, bytes]:
-        return PacketCodec.decode_ack(body)
-
-    def _verify_hello(self, body: bytes) -> Tuple[str, bytes, int, bytes]:
-        client_id, cnonce, ts, ticket, mac_value = self._decode_hello(body)
-        if not ts_ok(ts):
-            raise HandshakeError("hello timestamp out of skew")
-        expected = mac(self.psk, "HELLO", client_id, cnonce, ts, ticket)
-        if not hmac.compare_digest(expected, mac_value):
-            raise SecurityError("invalid hello mac")
-        return client_id, cnonce, ts, ticket
-
-    def _verify_prove(self, body: bytes, pending: PendingHandshake) -> None:
-        client_id, cnonce, snonce, cookie, ts, mac_value = self._decode_prove(body)
-        if client_id != pending.client_id:
-            raise SecurityError("prove client_id mismatch")
-        if cnonce != pending.cnonce or snonce != pending.snonce or cookie != pending.cookie:
-            raise SecurityError("prove values mismatch")
-        if not ts_ok(ts):
-            raise HandshakeError("prove timestamp out of skew")
-        expected = mac(self.psk, "PROVE", client_id, cnonce, snonce, cookie, ts)
-        if not hmac.compare_digest(expected, mac_value):
-            raise SecurityError("invalid prove mac")
-
-    def _next_session_id(self) -> int:
-        return secrets.randbits(63) | (1 << 63)
-
-    def _handle_hello(self, body: bytes, addr: Tuple[str, int]) -> None:
-        if len(self.sessions) >= self.max_clients:
-            self.logger.warning("session limit reached, dropping hello from %s:%s", addr[0], addr[1])
-            return
-        client_id, cnonce, ts, ticket = self._verify_hello(body)
-        if ticket:
-            restored = self._restore_ticket(ticket, client_id)
-            if restored is not None:
-                session_id, session_key = restored
-                session = self.sessions.get(session_id)
-                if session is None:
-                    session = SessionState(
-                        session_id=session_id,
-                        client_id=client_id,
-                        client_addr=addr,
-                        session_key=session_key,
-                        created_at=time.monotonic(),
-                        expires_at=time.monotonic() + self.session_ttl,
-                        resumption_ticket=b"",
-                    )
-                    self.sessions[session_id] = session
-                else:
-                    session.client_addr = addr
-                    session.session_key = session_key
-                    session.expires_at = time.monotonic() + self.session_ttl
-                    session.closed = False
-                session.resumption_ticket = self._session_ticket(session)
-                response_ts = now_ts()
-                snonce = secrets.token_bytes(16)
-                response_body = self._encode_ack(
-                    session.session_id,
-                    client_id,
-                    cnonce,
-                    snonce,
-                    response_ts,
-                    session.resumption_ticket,
-                    mac(self.psk, "ACK", session.session_id, client_id, cnonce, snonce, response_ts, session.resumption_ticket),
-                )
-                header = PacketCodec.pack_header(MSG_ACK, 0, 0, 0, 0, 0, 0, len(response_body))
-                self._send_packet(addr, header + response_body)
-                self.logger.info("resumed session_id=%s client_id=%s addr=%s:%s", session.session_id, client_id, addr[0], addr[1])
-                return
-
-        snonce = secrets.token_bytes(16)
-        cookie = self._cookie(addr, client_id, cnonce, ts)
-        pending = PendingHandshake(
-            client_id=client_id,
-            client_addr=addr,
-            cnonce=cnonce,
-            snonce=snonce,
-            cookie=cookie,
-            ts=ts,
-            created_at=time.monotonic(),
-            expires_at=time.monotonic() + self.pending_ttl,
-        )
-        self.pending[(addr[0], addr[1], client_id, cnonce)] = pending
-        response_ts = now_ts()
-        response_body = self._encode_challenge(
-            client_id,
-            cnonce,
-            snonce,
-            cookie,
-            response_ts,
-            mac(self.psk, "CHALLENGE", client_id, cnonce, snonce, cookie, response_ts),
-        )
-        header = PacketCodec.pack_header(MSG_CHALLENGE, 0, 0, 0, 0, 0, 0, len(response_body))
-        self._send_packet(addr, header + response_body)
-        self.logger.info("handshake challenge sent to %s at %s:%s", client_id, addr[0], addr[1])
-
-    def _handle_prove(self, body: bytes, addr: Tuple[str, int]) -> None:
-        client_id, cnonce, _, _ = self._decode_prove(body)[:4]
-        key = (addr[0], addr[1], client_id, cnonce)
-        pending = self.pending.get(key)
-        if pending is None:
-            return
-        if pending.expires_at < time.monotonic():
-            self.pending.pop(key, None)
-            self.logger.warning("expired pending handshake for %s at %s:%s", client_id, addr[0], addr[1])
-            return
-        self._verify_prove(body, pending)
-        session_id = self._next_session_id()
-        session_key = derive_session_key(self.psk, client_id, pending.cnonce, pending.snonce)
-        session = SessionState(
-            session_id=session_id,
-            client_id=client_id,
-            client_addr=addr,
-            session_key=session_key,
-            created_at=time.monotonic(),
-            expires_at=time.monotonic() + self.session_ttl,
-        )
-        session.resumption_ticket = self._session_ticket(session)
-        self.sessions[session_id] = session
-        self.pending.pop(key, None)
-        response_ts = now_ts()
-        response_body = self._encode_ack(
-            session_id,
-            client_id,
-            pending.cnonce,
-            pending.snonce,
-            response_ts,
-            session.resumption_ticket,
-            mac(self.psk, "ACK", session_id, client_id, pending.cnonce, pending.snonce, response_ts, session.resumption_ticket),
-        )
-        header = PacketCodec.pack_header(MSG_ACK, 0, 0, 0, 0, 0, 0, len(response_body))
-        self._send_packet(addr, header + response_body)
-        self.logger.info("session established session_id=%s client_id=%s addr=%s:%s", session_id, client_id, addr[0], addr[1])
-
-    def _handle_ping(self, session_id: int, stream_id: int, seq: int, request_id: int, addr: Tuple[str, int]) -> None:
-        session = self.sessions.get(session_id)
-        if session is None:
-            return
-        if session.client_addr != addr:
-            self._issue_path_challenge(session, addr)
-            return
-        session.last_activity = time.monotonic()
-        window = session.recv_windows.setdefault(stream_id, ReplayWindow())
-        if not window.accept(seq):
-            return
-        ts = now_ts()
-        body = ts.to_bytes(8, "big")
-        nonce = PacketCodec.nonce(stream_id, seq)
-        aad = PacketCodec.pack_header(MSG_PONG, 0, session_id, stream_id, seq, request_id, 0, 8)
-        cipher = ChaCha20Poly1305(session.session_key)
-        enc_body = cipher.encrypt(nonce, body, aad)
-        header = PacketCodec.pack_header(MSG_PONG, FLAG_ENCRYPTED, session_id, stream_id, seq, request_id, 0, len(enc_body))
-        self._send_packet(addr, header + enc_body)
-
-    def _handle_path_response(self, session_id: int, body: bytes, addr: Tuple[str, int]) -> None:
-        session = self.sessions.get(session_id)
-        if session is None:
-            return
-        token = PacketCodec.decode_path_response(body)
-        addr_key = (addr[0], addr[1])
-        pending = session.path_validation.get(addr_key)
-        if pending is None:
-            return
-        expected_token, expires_at = pending
-        if expires_at < time.monotonic() or not hmac.compare_digest(expected_token, token):
-            return
-        session.client_addr = addr
-        session.path_validation.pop(addr_key, None)
-        self.logger.info("path validated session_id=%s addr=%s:%s", session_id, addr[0], addr[1])
-
-    def _path_validated(self, session: SessionState, addr: Tuple[str, int]) -> bool:
-        pending = session.path_validation.get((addr[0], addr[1]))
-        if pending is None:
-            return False
-        token, expires_at = pending
-        return expires_at >= time.monotonic() and bool(token)
-
-    def _issue_path_challenge(self, session: SessionState, addr: Tuple[str, int]) -> None:
-        addr_key = (addr[0], addr[1])
-        token, expires_at = session.path_validation.get(addr_key, (b"", 0.0))
-        if expires_at < time.monotonic() or not token:
-            token = secrets.token_bytes(16)
-            expires_at = time.monotonic() + self.path_validation_ttl
-            session.path_validation[addr_key] = (token, expires_at)
-            body = PacketCodec.encode_path_challenge(token)
-            header = PacketCodec.pack_header(MSG_PATH_CHALLENGE, 0, session.session_id, 0, 0, 0, 0, len(body))
-            self._send_packet(addr, header + body)
-            self.logger.debug("path challenge sent session_id=%s addr=%s:%s", session.session_id, addr[0], addr[1])
-
-    def _handle_request(
-        self,
-        session: SessionState,
-        method: int,
-        flags: int,
-        stream_id: int,
-        seq: int,
-        request_id: int,
-        path_bytes: bytes,
-        body: bytes,
-        addr: Tuple[str, int],
-    ) -> None:
-        cache_key = (stream_id, request_id)
-        cached = session.response_cache.get(cache_key)
-        if cached is not None:
-            packet, _ = cached
-            self._send_packet(addr, packet)
-            return
-
-        window = session.recv_windows.setdefault(stream_id, ReplayWindow())
-        if not window.accept(seq):
-            self.logger.debug("replay rejected session_id=%s stream=%s seq=%s", session.session_id, stream_id, seq)
-            return
-
-        if not path_bytes:
-            return
+    def _send_response(self, session: SessionState, request: Packet, request_hash: bytes, response: Response) -> None:
         try:
-            path = path_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            return
-
-        try:
-            decrypted = ChaCha20Poly1305(session.session_key).decrypt(
-                PacketCodec.nonce(stream_id, seq),
-                body,
-                PacketCodec.pack_header(
-                    MSG_REQUEST,
-                    flags,
-                    session.session_id,
-                    stream_id,
-                    seq,
-                    request_id,
-                    len(path_bytes),
-                    len(body),
-                    method=method,
-                )
-                + path_bytes,
-            )
-        except Exception as exc:
-            self.logger.debug("request decrypt failed session_id=%s stream=%s seq=%s: %r", session.session_id, stream_id, seq, exc)
-            return
-
-        ack_packet = PacketCodec.pack_header(MSG_FRAME_ACK, 0, session.session_id, stream_id, seq, request_id, 0, 0)
-        self._send_packet(addr, ack_packet)
-
-        route_path, query_params = split_path(path)
-        try:
-            handler, path_params = self.router.match(METHOD_NAMES.get(method, "NONE"), route_path)
-        except RouteNotFound:
-            response = Response.json({"detail": "not found"}, status_code=404)
-            self._send_response(session, stream_id, seq, request_id, response, addr)
-            return
-
-        request = Request(
-            app=self.app,
-            transport=TransportSessionProxy(session, self),
-            method=METHOD_NAMES.get(method, "NONE"),
-            path=route_path,
-            raw_path=path,
-            query_params=query_params,
-            path_params=path_params,
-            body=decrypted,
-            stream_id=stream_id,
-            request_id=request_id,
+            plain = PacketCodec.encode_body_plain(response.status_code, response.content_type, response.body)
+            packet = session.crypto.seal(MSG_RESPONSE, request.stream_id, request.request_id, plain)
+        except (PacketTooLarge, ProtocolError):
+            plain = PacketCodec.encode_body_plain(500, "text/plain", b"response exceeds protocol limit")
+            packet = session.crypto.seal(MSG_RESPONSE, request.stream_id, request.request_id, plain)
+        if len(session.response_cache) >= self.max_cached_responses:
+            session.response_cache.pop(next(iter(session.response_cache)))
+        session.response_cache[(request.stream_id, request.request_id)] = (
+            request_hash, packet, time.monotonic() + self.response_cache_ttl,
         )
-        task = asyncio.create_task(self._invoke_handler(handler, request))
-        session.inflight_requests[cache_key] = time.monotonic() + 10.0
-        task.add_done_callback(lambda fut: self._finish_request(fut, session, stream_id, seq, request_id, addr))
-        self.logger.debug("request accepted session_id=%s stream=%s seq=%s %s %s", session.session_id, stream_id, seq, request.method, request.path)
+        self._send_packet(session.client_addr, packet)
 
-    def _finish_request(
-        self,
-        fut: asyncio.Future[Response],
-        session: SessionState,
-        stream_id: int,
-        seq: int,
-        request_id: int,
-        addr: Tuple[str, int],
-    ) -> None:
-        try:
-            response = fut.result()
-        except Exception as exc:
-            self.logger.exception("handler failed session_id=%s stream=%s request_id=%s", session.session_id, stream_id, request_id)
-            response = Response.json({"detail": "internal server error", "error": str(exc)}, status_code=500)
-        self._send_response(session, stream_id, seq, request_id, response, addr)
-
-    def _send_response(
-        self,
-        session: SessionState,
-        stream_id: int,
-        seq: int,
-        request_id: int,
-        response: Response,
-        addr: Tuple[str, int],
-    ) -> None:
-        body_plain = PacketCodec.encode_body_plain(response.status_code, response.content_type, response.body)
-        nonce = PacketCodec.nonce(stream_id, seq)
-        header = PacketCodec.pack_header(
-            MSG_RESPONSE,
-            FLAG_ENCRYPTED | FLAG_RESPONSE,
-            session.session_id,
-            stream_id,
-            seq,
-            request_id,
-            0,
-            len(body_plain) + 16,
-        )
-        encrypted = ChaCha20Poly1305(session.session_key).encrypt(nonce, body_plain, header)
-        packet = header + encrypted
-        session.response_cache[(stream_id, request_id)] = (packet, time.monotonic() + self.response_cache_ttl)
-        session.inflight_requests.pop((stream_id, request_id), None)
-        self._send_packet(addr, packet)
-
-    def _handle_response(self, session: SessionState, flags: int, stream_id: int, seq: int, request_id: int, body: bytes) -> None:
-        return
-
-    def _handle_frame_ack(self, session: SessionState, stream_id: int, seq: int, request_id: int) -> None:
-        return
-
-    def _send_packet(self, addr: Tuple[str, int], packet: bytes) -> None:
+    def _send_packet(self, addr: Address, packet: bytes) -> None:
         if self.transport is not None:
             self.transport.sendto(packet, addr)
 
-    async def _invoke_handler(self, handler: Callable[..., Any], request: Request) -> Response:
-        kwargs = build_handler_kwargs(handler, request)
-        result = handler(**kwargs)
-        if inspect.isawaitable(result):
-            result = await result  # type: ignore[assignment]
-        return normalize_response(result)
+    def _drop_session(self, sid: int) -> None:
+        session = self.sessions.pop(sid, None)
+        if session is not None:
+            session.closed = True
+            for task in session.tasks:
+                task.cancel()
+
+    async def _cleanup_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(1)
+                now = time.monotonic()
+                for sid, pending in list(self.pending.items()):
+                    if pending.expires_at <= now:
+                        if pending.activating:
+                            continue
+                        self.pending.pop(sid, None)
+                        self._hello_index.pop((pending.client_addr, pending.hello_hash), None)
+                        if self._reserved_invitations.get(pending.enrollment_digest) == sid:
+                            self._reserved_invitations.pop(pending.enrollment_digest, None)
+                for sid, session in list(self.sessions.items()):
+                    if session.closed or session.expires_at <= now:
+                        self._drop_session(sid)
+                        continue
+                    for key, cached in list(session.response_cache.items()):
+                        if cached[2] <= now:
+                            session.response_cache.pop(key, None)
+                    for addr, (_, expiry) in list(session.path_validation.items()):
+                        if expiry <= now:
+                            session.path_validation.pop(addr, None)
+                for ip, bucket in list(self.rate_limits.items()):
+                    if now - bucket.updated > max(self.session_ttl, 60):
+                        self.rate_limits.pop(ip, None)
+        except asyncio.CancelledError:
+            pass

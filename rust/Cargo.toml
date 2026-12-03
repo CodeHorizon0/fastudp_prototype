@@ -1,0 +1,27 @@
+[package]
+name = "fastudp-native"
+version = "0.5.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py313"] }
+pyo3-async-runtimes = { version = "0.27", features = ["tokio-runtime"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "io-util", "time"] }
+udp-stream = "=0.0.13"
+libpqc = { path = "vendor/libpqc" }
+zeroize = "1.9"
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,35 @@
+[package]
+name = "libpqc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Native and WebAssembly X-Wing sealed-box encryption"
+
+[lib]
+name = "libpqc"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22.1"
+zeroize = "1.9"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dryoc = { version = "=2.0.1", default-features = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+dryoc = { version = "=2.0.1", default-features = false, features = ["std"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+wasm-bindgen = "0.2"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+
+[package.metadata.wasm-pack.profile.profiling]
+wasm-opt = false
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

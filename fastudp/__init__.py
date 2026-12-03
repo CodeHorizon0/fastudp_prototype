@@ -1,3 +1,4 @@
+from .pq import PostQuantumKeyPair, load_public_key
 from .client import FastUDPClient, TransportChannel, TransportSession
 from .exceptions import (
     ConnectionClosed,
@@ -12,6 +13,8 @@ from .routing import FastUDPApp, Request, Response
 from .server import FastUDPServer
 
 __all__ = [
+    "PostQuantumKeyPair",
+    "load_public_key",
     "FastUDPApp",
     "FastUDPClient",
     "FastUDPServer",

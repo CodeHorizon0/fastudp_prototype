@@ -3,10 +3,18 @@ from __future__ import annotations
 import hashlib
 import hmac
 import time
+from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from .constants import MAX_CLOCK_SKEW, REPLAY_WINDOW
+from .codec import Packet, PacketCodec
+from .constants import (
+    CONTROL_STREAM_ID, DEFAULT_STREAM_LIMIT, FLAG_ENCRYPTED, FLAG_RESPONSE,
+    HEADER_SIZE, MAX_PACKET_SIZE, MSG_RESPONSE, REPLAY_WINDOW,
+)
+from .exceptions import PacketTooLarge, ProtocolError, SecurityError
 
 
 class TokenBucket:
@@ -60,67 +68,70 @@ class ReplayWindow:
         return True
 
 
-def hkdf_extract(salt: bytes, ikm: bytes) -> bytes:
-    return hmac.new(salt, ikm, hashlib.sha256).digest()
+def digest(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
 
 
-def hkdf_expand(prk: bytes, info: bytes, length: int) -> bytes:
-    okm = b""
-    t = b""
-    counter = 1
-    while len(okm) < length:
-        t = hmac.new(prk, t + info + bytes([counter]), hashlib.sha256).digest()
-        okm += t
-        counter += 1
-    return okm[:length]
+def mac(key: bytes, data: bytes) -> bytes:
+    return hmac.digest(key, data, "sha256")
 
 
-def mac(key: bytes, *parts: object) -> bytes:
-    digest = hmac.new(key, digestmod=hashlib.sha256)
-    first = True
-    for part in parts:
-        if not first:
-            digest.update(b"|")
-        first = False
-        if isinstance(part, bytes):
-            digest.update(part)
-        else:
-            digest.update(str(part).encode("utf-8"))
-    return digest.digest()
+@dataclass(frozen=True, slots=True, repr=False)
+class SessionKeys:
+    client_write: bytes
+    server_write: bytes
+    client_confirm: bytes
+    server_confirm: bytes
 
 
-def now_ts() -> int:
-    return int(time.time())
+def derive_session_keys(client_random: bytes, server_random: bytes, transcript: bytes) -> SessionKeys:
+    if len(client_random) != 32 or len(server_random) != 32 or len(transcript) != 32:
+        raise SecurityError("invalid key schedule input")
+    def derive(label: bytes) -> bytes:
+        return HKDF(algorithm=SHA256(), length=32, salt=transcript,
+                    info=b"FastUDP-v4/X-Wing/" + label).derive(client_random + server_random)
+    return SessionKeys(derive(b"client-write"), derive(b"server-write"),
+                       derive(b"client-confirm"), derive(b"server-confirm"))
 
 
-def ts_ok(ts: int, skew: int = MAX_CLOCK_SKEW) -> bool:
-    return abs(int(time.time()) - int(ts)) <= skew
+@dataclass(slots=True, repr=False)
+class TrafficState:
+    session_id: int
+    send_key: bytes
+    recv_key: bytes
+    max_streams: int = DEFAULT_STREAM_LIMIT
+    send_seqs: dict[int, int] = field(default_factory=dict)
+    recv_windows: dict[int, ReplayWindow] = field(default_factory=dict)
 
+    def _check_limit(self, mapping: dict, stream_id: int) -> None:
+        if stream_id not in mapping and stream_id != CONTROL_STREAM_ID:
+            if len(mapping) - int(CONTROL_STREAM_ID in mapping) >= self.max_streams:
+                raise ProtocolError("stream limit reached")
 
-def ticket_key(psk: bytes) -> bytes:
-    return hkdf_expand(hkdf_extract(b"fastudp-ticket-salt", psk), b"fastudp-ticket-key", 32)
+    def seal(self, kind: int, stream_id: int, request_id: int, plain: bytes, method: int = 0) -> bytes:
+        if len(plain) + HEADER_SIZE + 16 > MAX_PACKET_SIZE:
+            raise PacketTooLarge("encrypted packet exceeds 4096 bytes")
+        self._check_limit(self.send_seqs, stream_id)
+        seq = self.send_seqs.get(stream_id, 0)
+        nonce = PacketCodec.nonce(stream_id, seq)
+        flags = FLAG_ENCRYPTED | (FLAG_RESPONSE if kind == MSG_RESPONSE else 0)
+        header = PacketCodec.pack_header(kind, flags, self.session_id, stream_id, seq,
+                                        request_id, 0, len(plain) + 16, method)
+        encrypted = ChaCha20Poly1305(self.send_key).encrypt(nonce, plain, header)
+        self.send_seqs[stream_id] = seq + 1
+        return header + encrypted
 
+    def open(self, packet: Packet) -> bytes:
+        if packet.session_id != self.session_id:
+            raise SecurityError("session mismatch")
+        try:
+            return ChaCha20Poly1305(self.recv_key).decrypt(
+                PacketCodec.nonce(packet.stream_id, packet.seq), packet.body, packet.header,
+            )
+        except Exception as exc:
+            raise SecurityError("packet authentication failed") from exc
 
-def seal_ticket(psk: bytes, payload: bytes) -> bytes:
-    key = ticket_key(psk)
-    nonce = hashlib.sha256(b"fastudp-ticket-nonce" + payload + psk).digest()[:12]
-    return nonce + ChaCha20Poly1305(key).encrypt(nonce, payload, b"fastudp-ticket-aad")
-
-
-def open_ticket(psk: bytes, ticket: bytes) -> bytes:
-    if len(ticket) < 12 + 16:
-        raise ValueError("ticket too small")
-    key = ticket_key(psk)
-    nonce = ticket[:12]
-    cipher = ticket[12:]
-    return ChaCha20Poly1305(key).decrypt(nonce, cipher, b"fastudp-ticket-aad")
-
-
-def derive_session_key(psk: bytes, client_id: str, cnonce: bytes, snonce: bytes) -> bytes:
-    prk = hkdf_extract(snonce + cnonce, psk)
-    info = b"fastudp-session|" + client_id.encode("utf-8") + b"|" + cnonce + b"|" + snonce
-    return hkdf_expand(prk, info, 32)
-
-
-def derive_post_quantum_session_key(shared_secret: bytes, session_key: bytes) -> bytes:
-    return hashlib.sha256(b"fastudp-pq|" + shared_secret + session_key).digest()
+    def accept(self, packet: Packet) -> bool:
+        self._check_limit(self.recv_windows, packet.stream_id)
+        window = self.recv_windows.setdefault(packet.stream_id, ReplayWindow())
+        return window.accept(packet.seq)

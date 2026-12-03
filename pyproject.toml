@@ -1,7 +1,11 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
 [project]
 name = "fastudp"
-version = "0.2.0"
-description = "Production-oriented UDP transport layer with FastAPI-like routing and QUIC-inspired features"
+version = "0.5.0"
+description = "Rust UDP transport with automatic X-Wing identities, pairing and Python routing"
 requires-python = ">=3.13"
 dependencies = [
   "cryptography>=42.0.0",
@@ -9,3 +13,10 @@ dependencies = [
 
 [project.scripts]
 fastudp = "fastudp.cli:main"
+
+[tool.maturin]
+manifest-path = "rust/Cargo.toml"
+python-source = "."
+module-name = "fastudp._native"
+features = ["pyo3/extension-module"]
+include = ["README.md", "PROTOCOL.md", "tests/**/*.py", "install.ps1"]
