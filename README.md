@@ -2,6 +2,7 @@
 
 Python request routing over a Rust UDP transport with automatic identities,
 mutual authentication, pairing, and persistent peer trust. Wire protocol: **v4**.
+With FastAPI like routing syntax.
 
 ## Stack
 
@@ -34,8 +35,7 @@ python3.13 -m venv .venv
 python -m pip install --editable . --config-settings=build-args=--profile=release
 ```
 
-Update both endpoints together. Reinstall after moving the project or changing
-Rust code. Run the following commands with `.venv` activated.
+Activate .venv
 
 ## Run
 
